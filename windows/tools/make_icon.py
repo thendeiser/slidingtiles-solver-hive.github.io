@@ -62,3 +62,21 @@ img.save(OUT, format="ICO",
          sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64),
                 (128, 128), (256, 256)])
 print("wrote", OUT)
+
+# The CI exe build runs PyInstaller with `--specpath build`, and PyInstaller
+# anchors a relative --icon path ("windows/icon.ico") to that spec path: it
+# looks the icon up at build\windows\icon.ico (that anchoring made the build
+# fail with "Icon input file ...\build\windows\icon.ico not found"). Write a
+# second copy at that exact spot so the automated exe build finds it. The
+# copy lives in the build work area only -- `--clean` clears
+# build\<specname>\, not build\ itself, so it survives the build -- and it
+# is generated, never committed.
+ROOT = os.path.dirname(os.path.dirname(HERE))            # .../<repo>
+CI_OUT = os.path.join(ROOT, "build", "windows", "icon.ico")
+try:
+    os.makedirs(os.path.dirname(CI_OUT), exist_ok=True)
+    with open(OUT, "rb") as src, open(CI_OUT, "wb") as dst:
+        dst.write(src.read())
+    print("wrote", CI_OUT)
+except OSError as exc:
+    print("note: could not copy the icon for the CI build:", exc)
