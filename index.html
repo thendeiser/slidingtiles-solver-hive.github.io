@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sliding Tiles Solver — The Hive Winterfest</title>
+<meta name="description" content="Upload a screenshot of The Hive's Winterfest Sliding Tiles puzzle and get the exact move sequence to solve it.">
+<style>
+  :root {
+    --bg: #0b1220;
+    --bg2: #101a2e;
+    --card: #152238;
+    --card2: #1b2c47;
+    --line: #27395a;
+    --text: #e8eefc;
+    --muted: #93a4c3;
+    --accent: #ffd23f;
+    --accent2: #4cc2ff;
+    --good: #3ddc84;
+    --warn: #ffb84c;
+    --bad: #ff5c6c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background:
+      radial-gradient(1200px 600px at 70% -10%, #1a2b4d 0%, transparent 60%),
+      radial-gradient(800px 400px at 10% 110%, #14203a 0%, transparent 55%),
+      var(--bg);
+    color: var(--text);
+    font: 16px/1.55 "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 80px; }
+  header.hero { text-align: center; padding: 34px 10px 10px; }
+  .badge {
+    display: inline-block; background: linear-gradient(90deg, #1d3665, #24406d);
+    border: 1px solid var(--line); color: var(--accent2);
+    padding: 4px 12px; border-radius: 999px; font-size: 13px; letter-spacing: .4px;
+  }
+  h1 {
+    margin: 14px 0 6px; font-size: 34px; line-height: 1.15;
+    background: linear-gradient(90deg, #fff, #bfe0ff 55%, #ffd23f);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .sub { color: var(--muted); max-width: 640px; margin: 0 auto; }
+  .card {
+    position: relative; z-index: 1;
+    background: linear-gradient(180deg, var(--card), var(--bg2));
+    border: 1px solid var(--line); border-radius: 16px;
+    padding: 22px; margin-top: 22px;
+    box-shadow: 0 12px 40px rgba(0,0,0,.35);
+  }
+  .hidden { display: none !important; }
+  h2 { margin: 4px 0 10px; font-size: 20px; }
+  h2 .step { color: var(--accent); }
+  .muted { color: var(--muted); }
+  .small { font-size: 13px; }
+
+  /* upload */
+  .dropzone {
+    border: 2px dashed #3a527f; border-radius: 14px; min-height: 150px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    cursor: pointer; transition: border-color .15s, background .15s; padding: 26px 14px;
+    background: rgba(20, 32, 56, .5); text-align: center;
+  }
+  .dropzone:hover, .dropzone.over { border-color: var(--accent2); background: rgba(36, 64, 109, .55); }
+  .dropzone .big { font-size: 19px; font-weight: 600; }
+  .btn {
+    appearance: none; border: 1px solid #3a527f; border-radius: 10px;
+    background: linear-gradient(180deg, #24406d, #1a2f52); color: var(--text);
+    padding: 10px 18px; font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+  .btn:hover { filter: brightness(1.15); }
+  .btn.primary { background: linear-gradient(180deg, #ffd23f, #e0a51f); color: #1c1500; border-color: #e8c035; }
+  .btn.small { padding: 6px 12px; font-size: 13px; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+
+  /* progress */
+  .progress { margin-top: 14px; }
+  .pbar { height: 10px; border-radius: 6px; background: #0d1426; overflow: hidden; border: 1px solid var(--line); }
+  .pbar > div { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent2), var(--accent)); transition: width .25s; }
+  .ptext { color: var(--muted); margin-top: 6px; font-size: 14px; }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  canvas { max-width: 100%; border-radius: 10px; display: block; }
+  .canvasbox { background: #0a1120; border: 1px solid var(--line); border-radius: 12px; padding: 10px; }
+  .canvasbox .cap { font-size: 13px; color: var(--muted); margin-top: 8px; text-align: center; }
+
+  .stats { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+  .stat { background: var(--card2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; min-width: 130px; }
+  .stat b { display: block; font-size: 20px; }
+  .stat span { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .6px; }
+
+  /* moves */
+  .player { display: grid; grid-template-columns: minmax(280px, 1fr) 1.2fr; gap: 22px; }
+  @media (max-width: 860px) { .player { grid-template-columns: 1fr; } }
+  .movecard {
+    background: var(--card2); border: 1px solid var(--line); border-radius: 14px;
+    padding: 18px; text-align: center;
+  }
+  .movecard .num { color: var(--muted); font-size: 13px; letter-spacing: 1px; }
+  .movecard .big { font-size: 26px; font-weight: 800; margin: 6px 0 2px; }
+  .movecard .dir { color: var(--accent); font-size: 30px; }
+  .movelist {
+    max-height: 340px; overflow: auto; border: 1px solid var(--line); border-radius: 12px;
+    background: #0c1526; padding: 6px;
+  }
+  .movelist .mi { display: flex; gap: 10px; padding: 4px 10px; border-radius: 8px; font-variant-numeric: tabular-nums; }
+  .movelist .mi.current { background: #24406d; font-weight: 700; }
+  .movelist .mi.done { color: #5f7396; }
+  .movelist .mi .d { width: 24px; text-align: center; }
+  .movelist .idx { color: var(--muted); width: 46px; text-align: right; }
+  .controls { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .controls input[type=range] { flex: 1; min-width: 160px; }
+
+  table.tiles { border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  table.tiles td, table.tiles th { border: 1px solid var(--line); padding: 4px 9px; text-align: center; font-size: 13px; }
+  table.tiles th { color: var(--muted); background: var(--card2); }
+
+  .note { border-left: 3px solid var(--accent2); background: rgba(76,194,255,.08); padding: 10px 14px; border-radius: 8px; font-size: 14px; margin-top: 12px; }
+  .warn { border-left-color: var(--warn); background: rgba(255,184,76,.08); }
+  .err { border-left-color: var(--bad); background: rgba(255,92,108,.08); }
+
+  footer { text-align: center; color: #5f7396; font-size: 13px; margin-top: 40px; }
+  footer a { color: var(--accent2); }
+  .kbd { font-family: ui-monospace, Consolas, monospace; background: #0c1526; border: 1px solid var(--line); border-radius: 6px; padding: 1px 7px; font-size: 12px; }
+
+  /* board overlay canvas */
+  .overlay-wrap { position: relative; display: inline-block; max-width: 100%; }
+  .overlay-wrap canvas { width: 100%; height: auto; }
+  .corner-handle { position: absolute; width: 18px; height: 18px; border-radius: 50%; background: var(--accent); border: 2px solid #fff; transform: translate(-50%, -50%); cursor: grab; }
+  .edit-hint { color: var(--accent); font-size: 14px; }
+</style>
+</head>
+<body>
+<svg class="snow" aria-hidden="true"></svg>
+<div class="wrap">
+
+  <header class="hero">
+    <span class="badge">THE HIVE · WINTERFEST</span>
+    <h1>Sliding Tiles Solver</h1>
+    <p class="sub">Upload a screenshot of the in-game <b>Sliding Tiles</b> puzzle and this page works out the
+    full sequence of moves that completes it — from any angle, distance or brightness. Everything runs
+    locally in your browser; nothing is uploaded anywhere.</p>
+  </header>
+
+  <section class="card" id="sec-upload">
+    <h2><span class="step">1.</span> Upload your puzzle screenshot</h2>
+    <div class="dropzone" id="dropzone">
+      <div class="big">Drop a screenshot here</div>
+      <div class="muted">or click to browse · paste with <span class="kbd">Ctrl&nbsp;+&nbsp;V</span> · PNG / JPG</div>
+      <input type="file" id="file" accept="image/*" hidden>
+    </div>
+    <div class="progress hidden" id="progress">
+      <div class="pbar"><div id="pbarfill"></div></div>
+      <div class="ptext" id="ptext">starting…</div>
+    </div>
+  </section>
+
+  <section class="card hidden" id="sec-result">
+    <h2><span class="step">2.</span> Detected board</h2>
+    <div class="grid2">
+      <div>
+        <div class="canvasbox">
+          <div class="overlay-wrap"><canvas id="cvShot"></canvas></div>
+          <div class="cap">your screenshot · the detected board is outlined</div>
+        </div>
+      </div>
+      <div>
+        <div class="canvasbox">
+          <canvas id="cvBoard" width="512" height="512"></canvas>
+          <div class="cap">board as the solver sees it (click two tiles to swap if something is off)</div>
+        </div>
+        <div class="stats">
+          <div class="stat"><b id="stTiles">–</b><span>tiles found</span></div>
+          <div class="stat"><b id="stHole">–</b><span>empty slot</span></div>
+          <div class="stat"><b id="stConf">–</b><span>match confidence</span></div>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button class="btn primary" id="btnSolve">Solve it</button>
+          <button class="btn" id="btnCorners">Adjust corners</button>
+          <button class="btn" id="btnNew">New screenshot</button>
+        </div>
+        <div id="detectNotes"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card hidden" id="sec-solve">
+    <h2><span class="step">3.</span> Your moves</h2>
+    <div class="player">
+      <div>
+        <div class="movecard">
+          <div class="num" id="mvNum">MOVE 0 / 0</div>
+          <div class="big" id="mvText">–</div>
+          <div class="dir" id="mvDir">–</div>
+          <div class="muted small" id="mvHint">In game: click the highlighted tile.</div>
+        </div>
+        <div class="canvasbox" style="margin-top:14px">
+          <canvas id="cvPlay" width="512" height="512"></canvas>
+          <div class="cap">board state · tap the highlighted tile in-game</div>
+        </div>
+        <div class="controls">
+          <button class="btn small" id="btnPrev">◀ Prev</button>
+          <button class="btn small primary" id="btnNext">Next ▶</button>
+          <button class="btn small" id="btnPlay">Auto ▶▶</button>
+          <input type="range" id="scrub" min="0" max="0" value="0">
+        </div>
+      </div>
+      <div>
+        <div class="row" style="justify-content:space-between">
+          <b id="mvTotal">0 moves</b>
+          <button class="btn small" id="btnCopy">Copy all moves</button>
+        </div>
+        <div class="movelist" id="mvList"></div>
+        <div class="note" id="doneNote" style="display:none">
+          All moves done — the last tile appears at the top-right corner and the puzzle completes.
+          If the reward did not trigger, double-check the detected board above and swap any tile that
+          looks wrong, then solve again.
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    Built for the Hive Winterfest <b>Sliding Tiles</b> puzzle (8×8, hidden tile at the top-right).<br>
+    Open-source solver page — detection, matching and move search all run 100% locally in your browser.
+  </footer>
+</div>
+
+<script src="refdata.js"></script>
+<script src="solver.js"></script>
+<script src="pipeline.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
