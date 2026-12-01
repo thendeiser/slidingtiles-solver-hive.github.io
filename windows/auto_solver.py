@@ -5,9 +5,17 @@ puzzle (the 8x8 sliding puzzle on the wall in the Winterfest hub).
 
 It captures the screen, detects the scrambled board with the exact pipeline
 from the sibling web page (mask -> blob -> hull -> perspective warp ->
-tile classification), solves it, and taps the movement keys for you:
+tile classification), solves it, and presses the movement keys for you:
 
     W = UP, S = DOWN, A = LEFT, D = RIGHT
+
+Keys are sent the way Minecraft Bedrock actually reads them: DirectInput-
+style scan codes (not virtual keys -- Bedrock gameplay ignores those, which
+is why letters can appear in the game chat while the player never moves),
+and every key is genuinely held down ~120 ms like a real keypress instead
+of being tapped instantly. If the game still misses keys, F3 walks the
+alternative backends; and if the board simply does not change while keys
+are being sent, the solver notices and switches the backend by itself.
 
 Multi-monitor setups need no configuration: every display is captured in
 turn until the board is detected, and the display that works is kept for the
@@ -21,25 +29,28 @@ and re-plans automatically.
 Controls
     F1  start / stop the auto-solver (press once to start, again to stop)
     F2  quit the program
-    F3  switch the key backend (keyboard <-> pydirectinput) if the game
-        ignores the default key presses
+    F3  switch the key backend (scan -> pydirect -> keyboard) if the game
+        ignores the keys
 
 Keep the game window focused while it plays.
 
 Setup:  pip install -r requirements.txt   (numpy, scipy, mss, keyboard)
-        optional: pip install pydirectinput   (then run with --input pydirect)
+        optional: pip install pydirectinput   (--input pydirect backend)
 
 Usage examples
     python auto_solver.py
     python auto_solver.py --delay 700 --verify-every 5
     python auto_solver.py --dry-run          # detect + plan, no key presses
+    python auto_solver.py --hold-ms 200       # if the game misses key presses
     python auto_solver.py --invert            # if tiles move opposite to keys
     python auto_solver.py --region 300,150,900,700 --debug
 """
 
 import argparse
+import ctypes
 import os
 import queue as _queue
+import random
 import sys
 import time
 
@@ -69,6 +80,99 @@ MAXDIM = 1400                 # screenshot processing size, like app.js
 KEY_FOR_DIR = {"up": "w", "down": "s", "left": "a", "right": "d"}
 INVERT_KEY_FOR_DIR = {"up": "s", "down": "w", "left": "d", "right": "a"}
 VERIFY_SETTLE_S = 0.15        # extra settle time before a verification capture
+
+# ------------------------------------------------------------ key backends
+# Minecraft Bedrock reads the scan code of a key event (the DirectInput/Raw
+# Input route), not the virtual key, so the default backend injects scan
+# codes through the Win32 SendInput API -- the same route a physical
+# keyboard takes into the game. A virtual-key event, by contrast, is only
+# good for text fields: that is exactly why the game chat "typed" the
+# letters while the player never moved. Keys are also genuinely HELD for a
+# while instead of tapped: a hold of ~120 ms registers as movement the way
+# a real keypress does, while an instant tap can go missing entirely.
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+SCAN_FOR_KEY = {"w": 0x11, "a": 0x1E, "s": 0x1F, "d": 0x20}
+KEY_HOLD_JITTER_MS = 25       # +- random jitter on the hold, human-like
+
+BACKEND_ORDER = ["scan", "pydirect", "keyboard"]
+BACKEND_DESC = {
+    "scan": "built-in DirectInput-style scan codes",
+    "pydirect": "the pydirectinput package, DirectInput events",
+    "keyboard": "virtual-key events via the keyboard package",
+}
+
+if sys.platform == "win32":
+    _PUL = ctypes.POINTER(ctypes.c_ulong)
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", ctypes.c_ushort),
+                    ("wScan", ctypes.c_ushort),
+                    ("dwFlags", ctypes.c_ulong),
+                    ("time", ctypes.c_ulong),
+                    ("dwExtraInfo", _PUL)]
+
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", ctypes.c_long),
+                    ("dy", ctypes.c_long),
+                    ("mouseData", ctypes.c_ulong),
+                    ("dwFlags", ctypes.c_ulong),
+                    ("time", ctypes.c_ulong),
+                    ("dwExtraInfo", _PUL)]
+
+    class _HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [("uMsg", ctypes.c_ulong),
+                    ("wParamL", ctypes.c_short),
+                    ("wParamH", ctypes.c_ushort)]
+
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("ki", _KEYBDINPUT),
+                    ("mi", _MOUSEINPUT),
+                    ("hi", _HARDWAREINPUT)]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_ulong),
+                    ("union", _INPUTUNION)]
+
+
+def _send_scan_key(key, up):
+    """Inject one scan-code key event with the Win32 SendInput API."""
+    if sys.platform != "win32":
+        raise RuntimeError("the scan key backend needs Windows; use "
+                           "--input keyboard on other systems")
+    if key not in SCAN_FOR_KEY:
+        raise RuntimeError("no scan code mapped for key %r" % key)
+    inp = _INPUT(type=INPUT_KEYBOARD)
+    ki = inp.union.ki
+    ki.wVk = 0
+    ki.wScan = SCAN_FOR_KEY[key]
+    ki.dwFlags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if up else 0)
+    n = ctypes.windll.user32.SendInput(1, ctypes.byref(inp),
+                                       ctypes.sizeof(_INPUT))
+    if n != 1:
+        raise RuntimeError("SendInput rejected the key event -- something "
+                           "is blocking injected input (antivirus?); try "
+                           "--input pydirect or --input keyboard")
+
+
+def available_backends():
+    """Key backends usable on this machine, in preference order."""
+    usable = {"scan": sys.platform == "win32",
+              "pydirect": pydirectinput is not None,
+              "keyboard": keyboard is not None}
+    return [b for b in BACKEND_ORDER if usable[b]]
+
+
+def next_backend(current):
+    """The backend after `current` (wraps around), or None if there is
+    only one usable backend on this machine."""
+    avail = available_backends()
+    if len(avail) < 2:
+        return None
+    if current not in avail:
+        return avail[0]
+    return avail[(avail.index(current) + 1) % len(avail)]
 
 
 def _log(tag, msg):
@@ -269,6 +373,7 @@ class Session(object):
         self.mon = cfg.mon          # display detection settled on (None=auto)
         # near-identical tiles: interchangeable when re-reading the board
         self.dup_pairs = detector.ambig_pairs
+        self.stalls = 0           # key sends that changed nothing on screen
 
     # -- capture + detect -----------------------------------------
     def grab(self):
@@ -488,22 +593,81 @@ class Session(object):
         key = keymap[mv["dir"]]
         if self.cfg.dry_run:
             return
-        if self.cfg.input == "pydirect":
+        self.press_key(key)
+
+    def press_key(self, key):
+        """Press and release `key`, holding it for a human-like moment.
+
+        A real keypress is held ~100-150 ms, and Minecraft Bedrock needs
+        that much to register movement; an instant virtual-key tap is the
+        "keys show up in chat but the player never moves" failure mode.
+        Every backend presses the same way: scan codes and pydirectinput
+        send what the game reads, keyboard is kept as a last resort.
+        """
+        hold = self.cfg.hold_ms / 1000.0 + random.uniform(
+            -KEY_HOLD_JITTER_MS, KEY_HOLD_JITTER_MS) / 1000.0
+        hold = max(0.02, hold)
+        backend = self.cfg.input
+        if backend == "scan":
+            _send_scan_key(key, up=False)
+            time.sleep(hold)
+            _send_scan_key(key, up=True)
+        elif backend == "pydirect":
             if pydirectinput is None:
                 raise RuntimeError("--input pydirect needs the pydirectinput "
                                    "package: pip install pydirectinput")
-            pydirectinput.press(key)
+            pydirectinput.PAUSE = 0        # we do our own waiting
+            pydirectinput.keyDown(key)
+            time.sleep(hold)
+            pydirectinput.keyUp(key)
         else:
             if keyboard is None:
                 raise RuntimeError("the 'keyboard' package is missing -- "
                                    "pip install -r requirements.txt")
-            keyboard.press_and_release(key)
+            keyboard.keyDown(key)
+            time.sleep(hold)
+            keyboard.keyUp(key)
+
+    def stalled(self, plan_state, sent):
+        """True if the on-screen board is still the one this segment
+        started from although `sent` keys were sent -- the game is not
+        registering the keys at all (Bedrock ignores virtual-key events,
+        and some setups block injected scan codes too: it happens)."""
+        return (sent > 0
+                and boards_agree(list(self.start_state), plan_state,
+                                 self.dup_pairs))
+
+    def switch_backend_on_stall(self, sent):
+        """Keys are not reaching the game: log it, cycle to the next key
+        backend and keep playing. Returns False when every backend was
+        already tried and the keys still do not register."""
+        self.stalls += 1
+        avail = available_backends()
+        _log("play", "the board did not change after %d key(s) -- the game "
+             "is not registering them" % sent)
+        if self.stalls >= len(avail):
+            _log("play", "keys are not reaching the game on any backend "
+                 "(%s) -- stopping. Make sure the Minecraft window is "
+                 "focused, that you are in game (no chat or pause menu "
+                 "open), then press F1 to try again" % ", ".join(avail))
+            return False
+        nxt = next_backend(self.cfg.input)
+        if nxt is None:
+            _log("play", "no other key backend is available -- stopping; "
+                 "check that the Minecraft window is focused")
+            return False
+        self.cfg.input = nxt
+        _log("play", "switching the key backend to %s (%s) and continuing"
+             % (nxt, BACKEND_DESC.get(nxt, "key backend")))
+        return True
 
     def play(self, control):
         verify_every = self.cfg.verify_every
         recoveries = 0
         moves_done = 0
         while True:
+            plan_state = tuple(self.start_state)   # board this segment starts
+            sent_since_plan = 0                     # keys sent on this plan
             n = len(self.moves)
             broke = False
             for i, mv in enumerate(self.moves):
@@ -512,6 +676,7 @@ class Session(object):
                     return "stopped"
                 self.send_move(mv)
                 moves_done += 1
+                sent_since_plan += 1
                 sleep_interruptible(self.cfg.delay / 1000.0, control)
                 if control.stop:
                     _log("play", "stopped by F1")
@@ -528,6 +693,11 @@ class Session(object):
                             return "solved"
                         if rec != "ok":
                             return "failed"
+                        if self.stalled(plan_state, sent_since_plan):
+                            # nothing moved: the game is ignoring the keys
+                            if not self.switch_backend_on_stall(
+                                    sent_since_plan):
+                                return "failed"
                         recoveries += 1
                         if recoveries > self.cfg.max_recover:
                             _log("play", "too many recoveries -- stopping")
@@ -546,6 +716,10 @@ class Session(object):
                 return "solved"
             if rec != "ok":
                 return "failed"
+            if self.stalled(plan_state, sent_since_plan):
+                # the whole move list was sent and nothing moved at all
+                if not self.switch_backend_on_stall(sent_since_plan):
+                    return "failed"
             recoveries += 1
             if recoveries > self.cfg.max_recover:
                 _log("play", "too many recoveries -- stopping")
@@ -611,10 +785,20 @@ def main():
                              "to the direction of the key)")
     parser.add_argument("--dry-run", action="store_true",
                         help="detect and plan, but do not send any keys")
-    parser.add_argument("--input", choices=["keyboard", "pydirect"],
-                        default="keyboard",
-                        help="method used to send W/A/S/D (default keyboard; "
-                             "use pydirect for games that ignore it)")
+    parser.add_argument("--input", choices=["scan", "pydirect", "keyboard"],
+                        default="scan",
+                        help="method used to send W/A/S/D: scan = "
+                             "DirectInput-style scan codes via SendInput "
+                             "(default; the kind of key event Minecraft "
+                             "Bedrock actually registers), pydirect = the "
+                             "pydirectinput package (also scan codes), "
+                             "keyboard = plain virtual-key events (mostly "
+                             "ignored by game input)")
+    parser.add_argument("--hold-ms", type=int, default=120,
+                        help="how long each key is held down, in ms (default "
+                             "120, a human-like keypress; Bedrock ignores "
+                             "instant taps). Raise it if the game misses "
+                             "keys, lower it if one press slides 2 tiles")
     parser.add_argument("--max-median", type=float, default=4.5,
                         help="abort if the median tile-match distance exceeds "
                              "this (default 4.5)")
@@ -649,6 +833,10 @@ def main():
         _log("setup", "the 'keyboard' package is missing -- pip install -r "
              "requirements.txt")
         return 1
+    if cfg.input not in available_backends():
+        # e.g. "scan" on a non-Windows dev machine: use a backend that can
+        # actually send keys here (the scan backend needs Windows)
+        cfg.input = available_backends()[-1]
 
     control = Control()
     commands = _queue.Queue()
@@ -669,17 +857,14 @@ def main():
         _log("f2", "quitting...")
 
     def on_f3():
-        """Toggle the key backend (some games ignore virtual-key events)."""
-        if cfg.input == "pydirect":
-            cfg.input = "keyboard"
-            _log("f3", "key backend switched to keyboard")
-        else:
-            if pydirectinput is None:
-                _log("f3", "the pydirectinput package is missing -- pip install "
-                     "pydirectinput (bundled in the prebuilt exe)")
-                return
-            cfg.input = "pydirect"
-            _log("f3", "key backend switched to pydirect (DirectInput events)")
+        """Cycle the key backend (some games ignore some kinds of events)."""
+        nxt = next_backend(cfg.input)
+        if nxt is None:
+            _log("f3", "no other key backend available on this machine")
+            return
+        cfg.input = nxt
+        _log("f3", "key backend switched to %s (%s)"
+             % (nxt, BACKEND_DESC.get(nxt, "")))
 
     keyboard.add_hotkey("f1", on_f1, suppress=False)
     keyboard.add_hotkey("f2", on_f2, suppress=False)
@@ -688,15 +873,16 @@ def main():
     print()
     print("  F1 : start / stop the auto-solver")
     print("  F2 : quit the program")
-    print("  F3 : switch key backend (if the game ignores the keys)")
+    print("  F3 : switch key backend (scan -> pydirect -> keyboard)")
     if cfg.region:
         capture_desc = "region %s" % cfg.region
     elif cfg.mon is None:
         capture_desc = "display auto (the one with the board is picked at F1)"
     else:
         capture_desc = "monitor %d" % cfg.mon
-    print("  delay %d ms/move, verify every %s move(s), %s%s"
-          % (cfg.delay, cfg.verify_every or "no",
+    print("  keys: %s (each held ~%d ms), delay %d ms/move, verify every %s "
+          "move(s), %s%s"
+          % (cfg.input, cfg.hold_ms, cfg.delay, cfg.verify_every or "no",
              "DRY RUN, " if cfg.dry_run else "", capture_desc))
     print()
     _log("main", "waiting for F1... (open the puzzle in game first; keep the "
