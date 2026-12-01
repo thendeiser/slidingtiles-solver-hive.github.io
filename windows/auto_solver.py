@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""
+auto_solver.py -- Windows auto-solver for The Hive Winterfest sliding-tiles
+puzzle (the 8x8 sliding puzzle on the wall in the Winterfest hub).
+
+It captures the screen, detects the scrambled board with the exact pipeline
+from the sibling web page (mask -> blob -> hull -> perspective warp ->
+tile classification), solves it, and taps the movement keys for you:
+
+    W = UP, S = DOWN, A = LEFT, D = RIGHT
+
+Every move is followed by a short wait (default 650 ms, the tile slide
+animation), and every N moves the board is re-captured and re-classified to
+confirm the plan still matches the real board; on any divergence it re-detects
+and re-plans automatically.
+
+Controls
+    F1  start / stop the auto-solver (press once to start, again to stop)
+    F2  quit the program
+
+Keep the game window focused while it plays.
+
+Setup:  pip install -r requirements.txt   (numpy, scipy, mss, keyboard)
+        optional: pip install pydirectinput   (then run with --input pydirect)
+
+Usage examples
+    python auto_solver.py
+    python auto_solver.py --delay 700 --verify-every 5
+    python auto_solver.py --dry-run          # detect + plan, no key presses
+    python auto_solver.py --invert            # if tiles move opposite to keys
+    python auto_solver.py --region 300,150,900,700 --debug
+"""
+
+import argparse
+import os
+import queue as _queue
+import sys
+import time
+
+import numpy as np
+
+try:
+    import mss
+except ImportError:            # only needed when actually running a session
+    mss = None
+
+try:
+    import keyboard
+except ImportError:
+    keyboard = None
+
+try:
+    import pydirectinput
+except ImportError:
+    pydirectinput = None
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from detector import Detector, parity_repair       # noqa: E402
+from refdata import REF_ROWS                       # noqa: E402
+import solver as puzzle_solver                     # noqa: E402
+
+MAXDIM = 1400                 # screenshot processing size, like app.js
+KEY_FOR_DIR = {"up": "w", "down": "s", "left": "a", "right": "d"}
+INVERT_KEY_FOR_DIR = {"up": "s", "down": "w", "left": "d", "right": "a"}
+VERIFY_SETTLE_S = 0.15        # extra settle time before a verification capture
+
+
+def _log(tag, msg):
+    print("[%s] %s" % (tag, msg), flush=True)
+
+
+# ---------------------------------------------------------------- capture
+def capture_rgb(cfg):
+    """Full-screen (or --region) capture -> (H, W, 3) uint8 RGB array."""
+    if mss is None:
+        raise RuntimeError("the 'mss' package is missing -- pip install -r "
+                           "requirements.txt")
+    with mss.mss() as sct:
+        if cfg.region:
+            x, y, w, h = cfg.region
+            monitor = {"left": x, "top": y, "width": w, "height": h}
+        else:
+            monitor = sct.monitors[cfg.mon]
+        shot = sct.grab(monitor)
+        if cfg.debug_dir:
+            path = os.path.join(cfg.debug_dir, "capture_%03d.png" % cfg.debug_n)
+            cfg.debug_n += 1
+            try:
+                os.makedirs(cfg.debug_dir, exist_ok=True)
+                mss.tools.to_png(shot.rgb, shot.size, output=path)
+            except Exception:
+                pass
+        raw = np.frombuffer(shot.rgb, dtype=np.uint8)  # BGRA rows
+        bgr = raw.reshape(shot.height, shot.width, 4)
+        return np.ascontiguousarray(bgr[:, :, [2, 1, 0]])  # -> RGB
+
+
+def downscale(img, max_dim=MAXDIM):
+    """Box-mean downscale to at most max_dim on the long side (area average,
+    like a browser downscaling a screenshot onto a processing canvas)."""
+    H, W = img.shape[:2]
+    scale = min(1.0, max_dim / float(max(W, H)))
+    if scale >= 1.0:
+        return img
+    W2 = max(2, int(round(W * scale)))
+    H2 = max(2, int(round(H * scale)))
+    imgf = img.astype(np.float64)
+    cs = np.cumsum(np.cumsum(imgf, axis=0), axis=1)  # integral image
+    cs = np.pad(cs, ((1, 0), (1, 0), (0, 0)))       # zero row/col up front
+    xs = np.minimum(np.arange(W2 + 1) * W // W2, W)  # bin edges (inclusive)
+    ys = np.minimum(np.arange(H2 + 1) * H // H2, H)
+    xs = np.maximum.accumulate(xs)
+    ys = np.maximum.accumulate(ys)
+    sums = (cs[ys][:, xs][1:, 1:] - cs[ys][:, xs][:-1, 1:]
+            - cs[ys][:, xs][1:, :-1] + cs[ys][:, xs][:-1, :-1])
+    counts = np.outer(ys[1:] - ys[:-1], xs[1:] - xs[:-1]).astype(np.float64)
+    return np.clip(np.rint(sums / counts[:, :, None]), 0, 255).astype(np.uint8)
+
+
+# ---------------------------------------------------------------- helpers
+def apply_move(sim, mv):
+    """Slide the tile in the simulated board (in place)."""
+    sim[mv["from"]] = -1
+    sim[mv["to"]] = mv["tile"]
+
+
+def print_board(state):
+    """ASCII rendering of the detected board (__ = empty slot)."""
+    print("     detected board (numbers = tile id, __ = empty slot):")
+    for r in range(8):
+        cells = []
+        for c in range(8):
+            v = state[r * 8 + c]
+            cells.append("__" if v < 0 else "%02d" % v)
+        print("      " + " ".join(cells))
+    hole = state.index(-1)
+    _log("board", "empty slot at row %d, column %d"
+         % (hole // 8 + 1, hole % 8 + 1))
+
+
+def equivalents(state, dup_pairs):
+    """A state and its duplicate-tile-swap variants (the two pixel-identical
+    tiles are interchangeable, so classification may report them swapped)."""
+    out = [tuple(state)]
+    for i, j in dup_pairs:
+        if i in state and j in state:
+            s = list(state)
+            pi = s.index(i)
+            pj = s.index(j)
+            s[pi], s[pj] = j, i
+            out.append(tuple(s))
+    return out
+
+
+def boards_agree(actual, expected, dup_pairs):
+    return tuple(actual) in equivalents(expected, dup_pairs)
+
+
+def goal_state():
+    g = list(range(64))
+    g[7] = -1
+    return g
+
+
+def state_is_goal(actual, dup_pairs):
+    return tuple(actual) in equivalents(goal_state(), dup_pairs)
+
+
+def sleep_interruptible(seconds, control):
+    end = time.time() + seconds
+    while time.time() < end:
+        if control.stop:
+            return
+        time.sleep(0.02)
+
+
+# ---------------------------------------------------------------- session
+class Session(object):
+    """One F1-triggered run: capture -> detect -> solve -> play."""
+
+    def __init__(self, cfg, detector):
+        self.cfg = cfg
+        self.det = detector
+        self.quad = None
+        self.moves = []
+        self.start_state = None     # state the current move list solves from
+        self.dup_pairs = detector.dup_pairs
+
+    # -- capture + detect -----------------------------------------
+    def grab(self):
+        img = capture_rgb(self.cfg)
+        img = downscale(img)
+        return img
+
+    def detect_full(self, img, why="detection"):
+        t0 = time.time()
+        res = self.det.detect_board(img, on_progress=lambda f, m: _log("detect", m))
+        if not res or not res.get("ok"):
+            _log("detect", "%s failed: %s" % (why, (res or {}).get("error", "unknown")))
+            return None
+        state = [int(v) for v in res["state"]]
+        D = res["D"]
+        # parity repair, exactly like app.js finishDetection()
+        if not puzzle_solver.is_solvable(state):
+            rep = parity_repair(D, state)
+            if rep and rep["delta"] < 2.5:
+                s2 = list(state)
+                s2[rep["a"]], s2[rep["b"]] = s2[rep["b"]], s2[rep["a"]]
+                if puzzle_solver.is_solvable(s2):
+                    _log("detect", "two tiles look identical and were ambiguous; "
+                         "arranged in the solvable order (cells r%dc%d / r%dc%d)"
+                         % (rep["a"] // 8 + 1, rep["a"] % 8 + 1,
+                            rep["b"] // 8 + 1, rep["b"] % 8 + 1))
+                    state = s2
+        # confidence from the median tile-match distance
+        ds = sorted(D[i][state[i]] for i in range(64) if state[i] != -1)
+        med = ds[len(ds) >> 1] if ds else 0.0
+        _log("detect", "%s done in %.1f s (cost %.2f, median match %.2f)"
+             % (why, time.time() - t0, res["cost"], med))
+        if med > self.cfg.max_median:
+            _log("detect", "confidence too low (median match %.2f > %.2f) -- "
+                 "get closer to the board or clear the view, then press F1 again"
+                 % (med, self.cfg.max_median))
+            return None
+        if med > 2.5:
+            _log("detect", "warning: medium confidence (median match %.2f) -- "
+                 "watch the first few moves" % med)
+        return {"state": state, "hole": int(res["hole"]), "quad": res["quad"],
+                "D": D, "median": med}
+
+    # -- session lifecycle -----------------------------------------
+    def bootstrap(self):
+        _log("capture", "reading the screen...")
+        img = self.grab()
+        det = self.detect_full(img, "detection")
+        if det is None:
+            return False
+        self.quad = det["quad"]
+        state = det["state"]
+        print_board(state)
+        if puzzle_solver.is_goal_state(state):
+            _log("solve", "board is already solved")
+            return False
+        res = puzzle_solver.solve(state)
+        if not res["ok"]:
+            _log("solve", "solver failed: %s" % res["error"])
+            return False
+        self.moves = res["moves"]
+        self.start_state = state
+        est = len(self.moves) * self.cfg.delay / 1000.0
+        _log("solve", "plan: %d moves, about %.1f min at %d ms/move"
+             % (len(self.moves), est / 60.0, self.cfg.delay))
+        return True
+
+    # -- verification ----------------------------------------------
+    def expected_after(self, upto_index):
+        """The board we expect after moves[0..upto_index] were applied."""
+        sim = list(self.start_state)
+        for mv in self.moves[:upto_index + 1]:
+            apply_move(sim, mv)
+        return sim
+
+    def verify(self, expected):
+        """Re-capture and classify with the SAME quad; compare to the
+        simulated board. Returns 'match' | 'solved' | 'diverged'."""
+        time.sleep(VERIFY_SETTLE_S)
+        img = self.grab()
+        res = self.det.score_quad(img, self.quad)
+        if res is None:
+            return "diverged"
+        state2 = [int(v) for v in res["state"]]
+        if state_is_goal(state2, self.dup_pairs):
+            return "solved"
+        if boards_agree(state2, expected, self.dup_pairs):
+            return "match"
+        return "diverged"
+
+    # -- recovery ----------------------------------------------------
+    def recover(self):
+        """Full re-detection + re-solve from the current on-screen board."""
+        _log("verify", "re-detecting the board...")
+        img = self.grab()
+        det = self.detect_full(img, "re-detection")
+        if det is None:
+            return "failed"
+        self.quad = det["quad"]
+        state = det["state"]
+        if puzzle_solver.is_goal_state(state):
+            return "solved"
+        res = puzzle_solver.solve(state)
+        if not res["ok"]:
+            _log("solve", "solver failed: %s" % res["error"])
+            return "failed"
+        self.moves = res["moves"]
+        self.start_state = state
+        _log("solve", "new plan: %d moves" % len(self.moves))
+        return "ok"
+
+    # -- playing -----------------------------------------------------
+    def send_move(self, mv):
+        keymap = INVERT_KEY_FOR_DIR if self.cfg.invert else KEY_FOR_DIR
+        key = keymap[mv["dir"]]
+        if self.cfg.dry_run:
+            return
+        if self.cfg.input == "pydirect":
+            if pydirectinput is None:
+                raise RuntimeError("--input pydirect needs the pydirectinput "
+                                   "package: pip install pydirectinput")
+            pydirectinput.press(key)
+        else:
+            if keyboard is None:
+                raise RuntimeError("the 'keyboard' package is missing -- "
+                                   "pip install -r requirements.txt")
+            keyboard.press_and_release(key)
+
+    def play(self, control):
+        verify_every = self.cfg.verify_every
+        recoveries = 0
+        moves_done = 0
+        while True:
+            n = len(self.moves)
+            broke = False
+            for i, mv in enumerate(self.moves):
+                if control.stop:
+                    _log("play", "stopped by F1")
+                    return "stopped"
+                self.send_move(mv)
+                moves_done += 1
+                sleep_interruptible(self.cfg.delay / 1000.0, control)
+                if control.stop:
+                    _log("play", "stopped by F1")
+                    return "stopped"
+                if verify_every and (i + 1) % verify_every == 0:
+                    expected = self.expected_after(i)
+                    outcome = self.verify(expected)
+                    _on_verify(outcome, i + 1, n, moves_done)
+                    if outcome == "solved":
+                        return "solved"
+                    if outcome == "diverged":
+                        rec = self.recover()
+                        if rec == "solved":
+                            return "solved"
+                        if rec != "ok":
+                            return "failed"
+                        recoveries += 1
+                        if recoveries > self.cfg.max_recover:
+                            _log("play", "too many recoveries -- stopping")
+                            return "failed"
+                        broke = True
+                        break          # restart on the new move list
+            if broke:
+                continue
+            # move list exhausted: confirm the board is the goal state
+            outcome = self.verify(goal_state())
+            if outcome in ("match", "solved"):
+                return "solved"
+            # something drifted after the last move: recover and continue
+            rec = self.recover()
+            if rec == "solved":
+                return "solved"
+            if rec != "ok":
+                return "failed"
+            recoveries += 1
+            if recoveries > self.cfg.max_recover:
+                _log("play", "too many recoveries -- stopping")
+                return "failed"
+            if not self.moves:          # recovered to an already-solved board
+                return "solved"
+
+    def run(self, control):
+        if not self.bootstrap():
+            return "failed"
+        if self.cfg.dry_run:
+            _log("play", "dry run: first 10 moves: %s"
+                 % ", ".join("%s(%s)" % (m["dir"][0].upper(), m["tile"])
+                             for m in self.moves[:10]))
+            _log("play", "dry run complete -- no keys were sent")
+            return "dry-run"
+        _log("play", "playing %d moves (F1 to stop)..." % len(self.moves))
+        return self.play(control)
+
+
+def _on_verify(outcome, idx, n, moves_done):
+    if outcome == "match":
+        _log("verify", "move %d/%d: board matches the plan (%d sent)"
+             % (idx, n, moves_done))
+    elif outcome == "solved":
+        _log("verify", "move %d/%d: board is SOLVED (%d sent)"
+             % (idx, n, moves_done))
+    else:
+        _log("verify", "move %d/%d: board changed -- re-detecting (%d sent)"
+             % (idx, n, moves_done))
+
+
+# ---------------------------------------------------------------- control
+class Control(object):
+    def __init__(self):
+        self.stop = False        # session should stop at the next move
+        self.session_alive = False
+        self.quit = False
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Auto-solver for The Hive Winterfest sliding-tiles puzzle.")
+    parser.add_argument("--delay", type=int, default=650,
+                        help="ms to wait after each move (default 650; the "
+                             "tile slide animation). Recommended 500-750.")
+    parser.add_argument("--verify-every", type=int, default=8,
+                        help="re-capture and verify the board every N moves "
+                             "(0 = never; default 8)")
+    parser.add_argument("--mon", type=int, default=0,
+                        help="mss monitor index to capture (0 = all monitors, "
+                             "1 = primary; default 0)")
+    parser.add_argument("--region", default=None,
+                        help="capture only this region: 'x,y,width,height' in "
+                             "pixels of the selected monitor")
+    parser.add_argument("--invert", action="store_true",
+                        help="invert the key mapping (if tiles move opposite "
+                             "to the direction of the key)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="detect and plan, but do not send any keys")
+    parser.add_argument("--input", choices=["keyboard", "pydirect"],
+                        default="keyboard",
+                        help="method used to send W/A/S/D (default keyboard; "
+                             "use pydirect for games that ignore it)")
+    parser.add_argument("--max-median", type=float, default=4.5,
+                        help="abort if the median tile-match distance exceeds "
+                             "this (default 4.5)")
+    parser.add_argument("--max-recover", type=int, default=5,
+                        help="maximum board re-detections during one run "
+                             "(default 5)")
+    parser.add_argument("--debug", action="store_true",
+                        help="save captures to ./debug_captures/")
+    cfg = parser.parse_args()
+    if cfg.region:
+        try:
+            cfg.region = [int(v) for v in cfg.region.split(",")]
+            assert len(cfg.region) == 4
+        except Exception:
+            parser.error("--region must be 'x,y,width,height'")
+    cfg.debug_dir = "debug_captures" if cfg.debug else None
+    cfg.debug_n = 0
+
+    print(__doc__.strip().split("\n\n")[0].split("\n", 1)[1].strip())
+    print()
+    _log("setup", "loading the reference board...")
+    detector = Detector()
+    detector.load_reference(REF_ROWS)
+    _log("setup", "reference board loaded (%d tile(s), duplicate pair(s): %s)"
+         % (64 - 1, detector.dup_pairs or "none"))
+    if mss is None:
+        _log("setup", "the 'mss' package is missing -- pip install -r "
+             "requirements.txt")
+        return 1
+    if keyboard is None:
+        _log("setup", "the 'keyboard' package is missing -- pip install -r "
+             "requirements.txt")
+        return 1
+
+    control = Control()
+    commands = _queue.Queue()
+
+    def on_f1():
+        if control.session_alive:
+            if not control.stop:
+                control.stop = True
+                _log("f1", "stop requested -- stopping after this move...")
+        else:
+            commands.put("toggle")
+            _log("f1", "start requested")
+
+    def on_f2():
+        control.stop = True
+        control.quit = True
+        commands.put("quit")
+        _log("f2", "quitting...")
+
+    keyboard.add_hotkey("f1", on_f1, suppress=False)
+    keyboard.add_hotkey("f2", on_f2, suppress=False)
+
+    print()
+    print("  F1 : start / stop the auto-solver")
+    print("  F2 : quit the program")
+    print("  delay %d ms/move, verify every %s move(s), %s%s"
+          % (cfg.delay, cfg.verify_every or "no",
+             "DRY RUN, " if cfg.dry_run else "",
+             "monitor %d" % cfg.mon if not cfg.region else "region %s" % cfg.region))
+    print()
+    _log("main", "waiting for F1... (open the puzzle in game first; keep the "
+         "game window focused while it plays)")
+
+    while True:
+        cmd = commands.get()
+        if cmd == "quit":
+            break
+        if cmd == "toggle":
+            control.session_alive = True
+            control.stop = False
+            session = Session(cfg, detector)
+            try:
+                outcome = session.run(control)
+                if outcome == "solved":
+                    _log("done", "PUZZLE COMPLETE -- the hidden tile is now in "
+                         "the top-right corner")
+                elif outcome == "stopped":
+                    _log("done", "paused; press F1 to run again")
+                elif outcome == "dry-run":
+                    pass
+                else:
+                    _log("done", "run ended without solving; press F1 to try "
+                         "again (get the whole board clearly in view)")
+            except Exception as exc:                     # keep the loop alive
+                _log("error", "%s: %s" % (type(exc).__name__, exc))
+            control.session_alive = False
+            control.stop = False
+    _log("main", "bye")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
