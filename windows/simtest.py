@@ -8,10 +8,13 @@ simulated board exactly like the game would (W moves the tile below the blank
 up, etc.), and every capture re-renders the board as a synthetic screenshot.
 Optionally some key presses are dropped, which forces the mid-run verification
 to notice the divergence, re-detect and re-plan -- exercising the recovery
-path.
+path. A fourth scenario drops every key, which is the "game does not
+register the keys" case: the solver must notice the board never changes,
+walk the key backends and give up with a clear message instead of looping
+forever.
 
 Run:  python simtest.py
-Exit code 0 = the session solved the simulated puzzle.
+Exit code 0 = the sessions behaved as expected.
 """
 
 import os
@@ -94,7 +97,7 @@ def run_session(drop_rate, stop_after_keys=None, seed=1234):
 
     cfg = types.SimpleNamespace(
         delay=1, verify_every=8, mon=None, region=None, invert=False,
-        dry_run=False, input="keyboard", max_median=4.5, max_recover=8,
+        dry_run=False, input="scan", max_median=4.5, max_recover=8,
         debug_dir=None, debug_n=0)   # mon=None: default auto display pick
     test_control = types.SimpleNamespace(stop=False)
 
@@ -125,9 +128,24 @@ def main():
     print("[sim] outcome: %s (keys sent: %d)" % (outcome3, game3.keys_received))
     assert outcome3 == "stopped", "stop test failed: %r" % outcome3
 
+    print("[sim] dead-input run: every key press ignored, expect the solver "
+          "to notice, walk the key backends and give up...")
+    real_avail = auto_solver.available_backends
+    auto_solver.available_backends = lambda: ["scan", "pydirect", "keyboard"]
+    try:
+        outcome4, game4 = run_session(drop_rate=1.0, seed=11)
+    finally:
+        auto_solver.available_backends = real_avail
+    print("[sim] outcome: %s (keys 'sent': %d)" % (outcome4,
+                                                    game4.keys_received))
+    assert outcome4 == "failed", ("dead-input run should give up, got %r"
+                                  % outcome4)
+    assert game4.keys_received >= 24, ("dead-input run should have kept "
+                                       "trying across backends")
+
     print()
-    print("SIMULATION PASSED -- detect, play, verify, recovery and F1-stop "
-          "all work.")
+    print("SIMULATION PASSED -- detect, play, verify, recovery, F1-stop and "
+          "the dead-input give-up all work.")
     return 0
 
 
