@@ -17,6 +17,8 @@ and re-plans automatically.
 Controls
     F1  start / stop the auto-solver (press once to start, again to stop)
     F2  quit the program
+    F3  switch the key backend (keyboard <-> pydirectinput) if the game
+        ignores the default key presses
 
 Keep the game window focused while it plays.
 
@@ -70,12 +72,23 @@ def _log(tag, msg):
 
 
 # ---------------------------------------------------------------- capture
+def _mss_factory():
+    """mss.MSS on mss >= 10.2 (no DeprecationWarning), mss.mss otherwise."""
+    return getattr(mss, "MSS", None) or mss.mss
+
+
 def capture_rgb(cfg):
-    """Full-screen (or --region) capture -> (H, W, 3) uint8 RGB array."""
+    """Full-screen (or --region) capture -> (H, W, 3) uint8 RGB array.
+
+    The conversion is built straight from the raw 4-byte-per-pixel BGRA
+    buffer (``shot.raw``), the documented and stable layout on every mss
+    version; ``shot.rgb`` has been documented inconsistently (RGB vs BGR)
+    across mss releases, so it is not used here.
+    """
     if mss is None:
         raise RuntimeError("the 'mss' package is missing -- pip install -r "
                            "requirements.txt")
-    with mss.mss() as sct:
+    with _mss_factory()() as sct:
         if cfg.region:
             x, y, w, h = cfg.region
             monitor = {"left": x, "top": y, "width": w, "height": h}
@@ -90,9 +103,15 @@ def capture_rgb(cfg):
                 mss.tools.to_png(shot.rgb, shot.size, output=path)
             except Exception:
                 pass
-        raw = np.frombuffer(shot.rgb, dtype=np.uint8)  # BGRA rows
-        bgr = raw.reshape(shot.height, shot.width, 4)
-        return np.ascontiguousarray(bgr[:, :, [2, 1, 0]])  # -> RGB
+        w, h = shot.width, shot.height
+        arr = np.frombuffer(shot.raw, dtype=np.uint8)
+        if arr.size == 4 * w * h:                 # BGRA (Windows GDI backend)
+            bgr = arr.reshape(h, w, 4)[:, :, :3]
+            return np.ascontiguousarray(bgr[:, :, ::-1])      # -> RGB
+        if arr.size == 3 * w * h:                 # RGB backend fallback
+            return np.ascontiguousarray(arr.reshape(h, w, 3))
+        raise RuntimeError("capture buffer has %d bytes; expected %d or %d"
+                           % (arr.size, 4 * w * h, 3 * w * h))
 
 
 def downscale(img, max_dim=MAXDIM):
@@ -115,6 +134,37 @@ def downscale(img, max_dim=MAXDIM):
             - cs[ys][:, xs][1:, :-1] + cs[ys][:, xs][:-1, :-1])
     counts = np.outer(ys[1:] - ys[:-1], xs[1:] - xs[:-1]).astype(np.float64)
     return np.clip(np.rint(sums / counts[:, :, None]), 0, 255).astype(np.uint8)
+
+
+# ------------------------------------------------------- color variants
+# Some setups hand the program a washed-out (HDR-mapped) or channel-swapped
+# capture; if the plain capture classifies badly, these variants are tried
+# and the one that works is kept for the rest of the run.
+def channel_stretch(img):
+    """Per-channel 1/99 percentile stretch: restores the punchy colors of a
+    washed-out / HDR-mapped / dim capture; a healthy capture is unchanged."""
+    out = img.astype(np.float64)
+    for ch in range(3):
+        lo, hi = np.percentile(img[..., ch], [1.0, 99.0])
+        if hi - lo < 1.0:
+            continue
+        out[..., ch] = (out[..., ch] - float(lo)) * 255.0 / float(hi - lo)
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+COLOR_VARIANTS = [
+    (None, "as captured"),
+    ("stretch", "channel-stretched"),
+    ("bgr", "channel-swapped (BGR)"),
+]
+
+
+def apply_color_fix(img, fix):
+    if fix == "stretch":
+        return channel_stretch(img)
+    if fix == "bgr":
+        return np.ascontiguousarray(img[:, :, ::-1])
+    return img
 
 
 # ---------------------------------------------------------------- helpers
@@ -184,13 +234,14 @@ class Session(object):
         self.quad = None
         self.moves = []
         self.start_state = None     # state the current move list solves from
-        self.dup_pairs = detector.dup_pairs
+        self.color_fix = None       # capture variant detection settled on
+        # near-identical tiles: interchangeable when re-reading the board
+        self.dup_pairs = detector.ambig_pairs
 
     # -- capture + detect -----------------------------------------
     def grab(self):
-        img = capture_rgb(self.cfg)
-        img = downscale(img)
-        return img
+        img = downscale(capture_rgb(self.cfg))
+        return apply_color_fix(img, self.color_fix)
 
     def detect_full(self, img, why="detection"):
         t0 = time.time()
@@ -221,18 +272,65 @@ class Session(object):
             _log("detect", "confidence too low (median match %.2f > %.2f) -- "
                  "get closer to the board or clear the view, then press F1 again"
                  % (med, self.cfg.max_median))
-            return None
+            return {"state": state, "hole": int(res["hole"]),
+                    "quad": res["quad"], "D": D, "median": med, "low": True}
         if med > 2.5:
             _log("detect", "warning: medium confidence (median match %.2f) -- "
                  "watch the first few moves" % med)
         return {"state": state, "hole": int(res["hole"]), "quad": res["quad"],
-                "D": D, "median": med}
+                "D": D, "median": med, "low": False}
+
+    # -- adaptive capture -------------------------------------------
+    def detect_adaptive(self, why="detection"):
+        """Capture once and classify the board. If the plain capture misses
+        the confidence threshold, retry with color variants (channel
+        stretch / channel swap); the variant that works is remembered so
+        later verification captures are preprocessed the same way. When all
+        variants fail, the capture is saved to debug_captures/ so the shot
+        the program saw can be inspected (or attached to a GitHub issue)."""
+        _log("capture", "reading the screen...")
+        raw = downscale(capture_rgb(self.cfg))
+        best = None
+        for fix, label in COLOR_VARIANTS:
+            tag = why if fix is None else "%s [%s]" % (why, label)
+            det = self.detect_full(apply_color_fix(raw, fix), tag)
+            if det is None:            # structural failure (no board found)
+                continue
+            det["fix"] = fix
+            if not det["low"]:         # good enough -- stop here
+                best = det
+                break
+            if best is None or det["median"] < best["median"]:
+                best = det
+        if best is None or best.get("low"):
+            path = self.dump_image(raw, "failed")
+            if path:
+                _log("detect", "saved what the program saw to %s -- open it "
+                     "to check the view, or attach it to a GitHub issue"
+                     % path)
+            return None
+        self.color_fix = best["fix"]
+        return best
+
+    def dump_image(self, img, tag):
+        """Save an RGB uint8 array as a PNG into the debug folder."""
+        try:
+            d = self.cfg.debug_dir or "debug_captures"
+            os.makedirs(d, exist_ok=True)
+            n = getattr(self.cfg, "debug_n", 0)
+            self.cfg.debug_n = n + 1
+            path = os.path.join(d, "%s_%03d.png" % (tag, n))
+            if mss is None:
+                return None
+            mss.tools.to_png(np.ascontiguousarray(img).tobytes(),
+                             (img.shape[1], img.shape[0]), output=path)
+            return path
+        except Exception:
+            return None
 
     # -- session lifecycle -----------------------------------------
     def bootstrap(self):
-        _log("capture", "reading the screen...")
-        img = self.grab()
-        det = self.detect_full(img, "detection")
+        det = self.detect_adaptive("detection")
         if det is None:
             return False
         self.quad = det["quad"]
@@ -279,8 +377,7 @@ class Session(object):
     def recover(self):
         """Full re-detection + re-solve from the current on-screen board."""
         _log("verify", "re-detecting the board...")
-        img = self.grab()
-        det = self.detect_full(img, "re-detection")
+        det = self.detect_adaptive("re-detection")
         if det is None:
             return "failed"
         self.quad = det["quad"]
@@ -447,8 +544,9 @@ def main():
     _log("setup", "loading the reference board...")
     detector = Detector()
     detector.load_reference(REF_ROWS)
-    _log("setup", "reference board loaded (%d tile(s), duplicate pair(s): %s)"
-         % (64 - 1, detector.dup_pairs or "none"))
+    _log("setup", "reference board loaded (%d tile(s), duplicate pair(s): %s; "
+         "%d near-identical pair(s) are swapped-to-solvable on read)"
+         % (64 - 1, detector.dup_pairs or "none", len(detector.ambig_pairs)))
     if mss is None:
         _log("setup", "the 'mss' package is missing -- pip install -r "
              "requirements.txt")
@@ -476,12 +574,27 @@ def main():
         commands.put("quit")
         _log("f2", "quitting...")
 
+    def on_f3():
+        """Toggle the key backend (some games ignore virtual-key events)."""
+        if cfg.input == "pydirect":
+            cfg.input = "keyboard"
+            _log("f3", "key backend switched to keyboard")
+        else:
+            if pydirectinput is None:
+                _log("f3", "the pydirectinput package is missing -- pip install "
+                     "pydirectinput (bundled in the prebuilt exe)")
+                return
+            cfg.input = "pydirect"
+            _log("f3", "key backend switched to pydirect (DirectInput events)")
+
     keyboard.add_hotkey("f1", on_f1, suppress=False)
     keyboard.add_hotkey("f2", on_f2, suppress=False)
+    keyboard.add_hotkey("f3", on_f3, suppress=False)
 
     print()
     print("  F1 : start / stop the auto-solver")
     print("  F2 : quit the program")
+    print("  F3 : switch key backend (if the game ignores the keys)")
     print("  delay %d ms/move, verify every %s move(s), %s%s"
           % (cfg.delay, cfg.verify_every or "no",
              "DRY RUN, " if cfg.dry_run else "",

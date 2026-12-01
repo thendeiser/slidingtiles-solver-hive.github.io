@@ -379,6 +379,7 @@ class Detector(object):
         self._counts = {}
         self.ref_feats = None
         self.dup_pairs = []
+        self.ambig_pairs = []
 
     # -- reference -------------------------------------------------
     def load_reference(self, ref_rows):
@@ -400,6 +401,11 @@ class Detector(object):
                     continue
                 if D[i, j] < 1e-9:
                     self.dup_pairs.append((i, j))
+                elif D[i, j] < 2.5:
+                    # near-identical: interchangeable when re-reading the
+                    # board (same tolerance as the parity repair)
+                    self.ambig_pairs.append((i, j))
+        self.ambig_pairs = self.dup_pairs + self.ambig_pairs
         return self.ref_feats
 
     # -- features --------------------------------------------------
