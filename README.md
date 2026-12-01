@@ -46,7 +46,7 @@ If detection ever struggles with your shot, you can:
 | `app.js` | UI wiring, rendering, move player |
 | `pipeline.js` | board detection, warp, tile classification |
 | `solver.js` | sliding-puzzle move search (63 tiles + blank) |
-| `refdata.js` | quantized solved-board reference grid (64×64, 12-bit color) |
+| `refgrid0.js` … `refgrid7.js` | quantized solved-board reference grid (64×64, 12-bit color), split into loadable chunks |
 
 ## Notes
 
