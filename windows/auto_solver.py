@@ -9,6 +9,10 @@ tile classification), solves it, and taps the movement keys for you:
 
     W = UP, S = DOWN, A = LEFT, D = RIGHT
 
+Multi-monitor setups need no configuration: every display is captured in
+turn until the board is detected, and the display that works is kept for the
+whole run (--mon pins one display manually, --region crops the capture).
+
 Every move is followed by a short wait (default 650 ms, the tile slide
 animation), and every N moves the board is re-captured and re-classified to
 confirm the plan still matches the real board; on any divergence it re-detects
@@ -77,8 +81,34 @@ def _mss_factory():
     return getattr(mss, "MSS", None) or mss.mss
 
 
-def capture_rgb(cfg):
+def physical_monitors():
+    """[(index, monitor), ...] for the real displays, index 1-based.
+
+    mss monitor index 0 is skipped on purpose: it is not a display but the
+    virtual desktop spanning ALL displays. A capture of it shows every
+    monitor side by side, so a board living on one of them occupies only a
+    fraction of the image and shrinks too much to classify; on a
+    single-display setup index 1 is the same picture anyway.
+    """
+    if mss is None:
+        return []
+    with _mss_factory()() as sct:
+        return list(enumerate(sct.monitors[1:], start=1))
+
+
+def describe_monitor(idx, mon):
+    """One-line description of a display for the log (e.g. '#2 (1280x1024 at 1920,0)')."""
+    return "#%d (%dx%d at %d,%d)" % (idx, mon["width"], mon["height"],
+                                     mon["left"], mon["top"])
+
+
+def capture_rgb(cfg, mon=None):
     """Full-screen (or --region) capture -> (H, W, 3) uint8 RGB array.
+
+    `mon` is the mss monitor index to grab for full-screen captures (1 =
+    primary display, 2+ = further displays); it defaults to cfg.mon, and
+    finally to the primary display, so index 0 (the all-displays virtual
+    desktop) is only ever used when --mon 0 asks for it explicitly.
 
     The conversion is built straight from the raw 4-byte-per-pixel BGRA
     buffer (``shot.raw``), the documented and stable layout on every mss
@@ -93,7 +123,8 @@ def capture_rgb(cfg):
             x, y, w, h = cfg.region
             monitor = {"left": x, "top": y, "width": w, "height": h}
         else:
-            monitor = sct.monitors[cfg.mon]
+            idx = mon if mon is not None else cfg.mon
+            monitor = sct.monitors[idx if idx is not None else 1]
         shot = sct.grab(monitor)
         if cfg.debug_dir:
             path = os.path.join(cfg.debug_dir, "capture_%03d.png" % cfg.debug_n)
@@ -235,12 +266,13 @@ class Session(object):
         self.moves = []
         self.start_state = None     # state the current move list solves from
         self.color_fix = None       # capture variant detection settled on
+        self.mon = cfg.mon          # display detection settled on (None=auto)
         # near-identical tiles: interchangeable when re-reading the board
         self.dup_pairs = detector.ambig_pairs
 
     # -- capture + detect -----------------------------------------
     def grab(self):
-        img = downscale(capture_rgb(self.cfg))
+        img = downscale(capture_rgb(self.cfg, self.mon))
         return apply_color_fix(img, self.color_fix)
 
     def detect_full(self, img, why="detection"):
@@ -281,36 +313,93 @@ class Session(object):
                 "D": D, "median": med, "low": False}
 
     # -- adaptive capture -------------------------------------------
+    def _monitors_to_try(self):
+        """(index, monitor) pairs to capture this pass, best display first.
+
+        An explicit --mon (or --region) means exactly that one view, as
+        before. In the default auto mode every physical display is tried in
+        turn -- the display the board was found on earlier first -- so the
+        game window may sit on any monitor and still be found. The
+        all-displays virtual desktop (mss index 0) is never auto-tried: a
+        capture of it shows every monitor side by side and the board
+        occupies only a fraction of the image.
+        """
+        if self.cfg.region or self.cfg.mon is not None:
+            return [(self.cfg.mon if self.cfg.mon is not None else 1, None)]
+        try:
+            mons = physical_monitors()
+        except Exception:
+            mons = []
+        if not mons:
+            mons = [(1, None)]        # nothing enumerable: assume the primary
+        if self.mon is not None:
+            kept = [m for m in mons if m[0] == self.mon]
+            if kept:
+                return kept + [m for m in mons if m[0] != self.mon]
+        return mons
+
     def detect_adaptive(self, why="detection"):
-        """Capture once and classify the board. If the plain capture misses
-        the confidence threshold, retry with color variants (channel
-        stretch / channel swap); the variant that works is remembered so
-        later verification captures are preprocessed the same way. When all
-        variants fail, the capture is saved to debug_captures/ so the shot
-        the program saw can be inspected (or attached to a GitHub issue)."""
+        """Capture and classify the board. If the plain capture misses the
+        confidence threshold, retry with color variants (channel stretch /
+        channel swap); the variant that works is remembered so later
+        verification captures are preprocessed the same way. With the default
+        automatic display selection each physical display is tried the same
+        way until the board is confidently detected, and the display that
+        works is remembered too. When all of them fail, the best capture is
+        saved to debug_captures/ so the shot the program saw can be
+        inspected (or attached to a GitHub issue)."""
         _log("capture", "reading the screen...")
-        raw = downscale(capture_rgb(self.cfg))
+        scan = self.cfg.mon is None and not self.cfg.region
         best = None
-        for fix, label in COLOR_VARIANTS:
-            tag = why if fix is None else "%s [%s]" % (why, label)
-            det = self.detect_full(apply_color_fix(raw, fix), tag)
-            if det is None:            # structural failure (no board found)
-                continue
-            det["fix"] = fix
-            if not det["low"]:         # good enough -- stop here
-                best = det
-                break
-            if best is None or det["median"] < best["median"]:
-                best = det
-        if best is None or best.get("low"):
-            path = self.dump_image(raw, "failed")
-            if path:
-                _log("detect", "saved what the program saw to %s -- open it "
-                     "to check the view, or attach it to a GitHub issue"
-                     % path)
-            return None
-        self.color_fix = best["fix"]
-        return best
+        best_raw = None
+        fallback_raw = None
+        for mon, mon_info in self._monitors_to_try():
+            if scan:
+                _log("capture", "trying display %s..."
+                     % (describe_monitor(mon, mon_info) if mon_info
+                        else "#%d" % mon))
+            raw = downscale(capture_rgb(self.cfg, mon))
+            if fallback_raw is None:
+                fallback_raw = raw
+            best_here = None
+            for fix, label in COLOR_VARIANTS:
+                tag = why if fix is None else "%s [%s]" % (why, label)
+                det = self.detect_full(apply_color_fix(raw, fix), tag)
+                if det is None:            # structural failure (no board found)
+                    continue
+                det["fix"] = fix
+                det["mon"] = mon
+                if not det["low"]:         # good enough -- stop here
+                    best_here = det
+                    break
+                if best_here is None or det["median"] < best_here["median"]:
+                    best_here = det
+            if best_here is None:
+                continue                  # no board on this display either
+            if best is None or best_here["median"] < best["median"]:
+                best, best_raw = best_here, raw
+            if not best_here["low"]:
+                # confident detection: lock onto this display and stop scanning
+                if scan and self.mon != mon:
+                    _log("capture", "board found on display %s -- keeping it "
+                         "for the rest of the run"
+                         % (describe_monitor(mon, mon_info) if mon_info
+                            else "#%d" % mon))
+                self.mon = mon
+                self.color_fix = best_here["fix"]
+                return best_here
+        # every display failed, or only low-confidence boards everywhere
+        if best is not None:
+            if best["mon"] != self.mon:
+                self.mon = best["mon"]   # best guess if a later pass retries
+            self.color_fix = best["fix"]
+        path = self.dump_image(best_raw if best_raw is not None
+                               else fallback_raw, "failed")
+        if path:
+            _log("detect", "saved what the program saw to %s -- open it "
+                 "to check the view, or attach it to a GitHub issue"
+                 % path)
+        return None
 
     def dump_image(self, img, tag):
         """Save an RGB uint8 array as a PNG into the debug folder."""
@@ -506,12 +595,17 @@ def main():
     parser.add_argument("--verify-every", type=int, default=8,
                         help="re-capture and verify the board every N moves "
                              "(0 = never; default 8)")
-    parser.add_argument("--mon", type=int, default=0,
-                        help="mss monitor index to capture (0 = all monitors, "
-                             "1 = primary; default 0)")
+    parser.add_argument("--mon", type=int, default=None,
+                        help="capture this display only (mss monitor index: "
+                             "1 = primary, 2+ = further displays; 0 = the "
+                             "whole virtual desktop spanning all displays). "
+                             "Default: automatic -- every display is tried "
+                             "until the board is found, so the game window "
+                             "may be on any monitor")
     parser.add_argument("--region", default=None,
                         help="capture only this region: 'x,y,width,height' in "
-                             "pixels of the selected monitor")
+                             "virtual-screen pixels (left/top measured from "
+                             "the primary display's top-left corner)")
     parser.add_argument("--invert", action="store_true",
                         help="invert the key mapping (if tiles move opposite "
                              "to the direction of the key)")
@@ -595,10 +689,15 @@ def main():
     print("  F1 : start / stop the auto-solver")
     print("  F2 : quit the program")
     print("  F3 : switch key backend (if the game ignores the keys)")
+    if cfg.region:
+        capture_desc = "region %s" % cfg.region
+    elif cfg.mon is None:
+        capture_desc = "display auto (the one with the board is picked at F1)"
+    else:
+        capture_desc = "monitor %d" % cfg.mon
     print("  delay %d ms/move, verify every %s move(s), %s%s"
           % (cfg.delay, cfg.verify_every or "no",
-             "DRY RUN, " if cfg.dry_run else "",
-             "monitor %d" % cfg.mon if not cfg.region else "region %s" % cfg.region))
+             "DRY RUN, " if cfg.dry_run else "", capture_desc))
     print()
     _log("main", "waiting for F1... (open the puzzle in game first; keep the "
          "game window focused while it plays)")

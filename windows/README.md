@@ -61,8 +61,8 @@ of play (500-700 moves at 650 ms each).
 | --- | --- |
 | `--delay 650` | ms to wait after each move (the slide animation). Try 500-750. |
 | `--verify-every 8` | re-capture and verify the board every N moves (0 = never) |
-| `--mon 0` | mss monitor index (0 = all monitors, 1 = primary) |
-| `--region x,y,w,h` | capture only that region of the monitor (faster, avoids clutter) |
+| `--mon 1` | pin the display to capture (1 = primary, 2+ = further displays; 0 = the whole virtual desktop). Default: automatic -- each display is tried until the board is found |
+| `--region x,y,w,h` | capture only that region in virtual-screen pixels (faster, avoids clutter) |
 | `--invert` | use if tiles move opposite to the key you send |
 | `--dry-run` | detect + plan + print, but send no keys |
 | `--input keyboard\|pydirect` | key-send backend (see troubleshooting) |
@@ -80,10 +80,15 @@ Examples:
 
 1. **Capture** — full screen (or `--region`) via mss (built straight from the
    raw BGRA buffer, so the channel order is correct on every mss version),
-   downscaled to max 1400 px. If the capture classifies badly, two color
-   variants (a per-channel stretch for washed-out/HDR-style captures, and a
-   channel swap) are tried automatically, and the one that works is kept for
-   the whole run.
+   downscaled to max 1400 px. On a multi-monitor setup each physical display
+   is captured in turn until the board is detected, and the display that
+   works is kept for the whole run (mss index 0, the all-monitors virtual
+   desktop, is never auto-tried: a capture of it shows every monitor side
+   by side, the board shrinks to a fraction of the image and classification
+   fails with "confidence too low"). If a capture classifies badly, two
+   color variants (a per-channel stretch for washed-out/HDR-style captures,
+   and a channel swap) are tried automatically, and the one that works is
+   kept for the whole run.
 2. **Detect** — the exact pipeline from `pipeline.js`: board-ish pixel mask,
    largest blob, convex hull, corner candidates, perspective warp to a
    canonical 512x512 board, corner refinement by coordinate descent, tile
@@ -106,6 +111,12 @@ legal on the simulated board before it is sent.
 
 ## Troubleshooting
 
+- **Multi-monitor setups** — nothing to configure: every display is scanned
+  automatically and the one with the puzzle is kept for the run. `--mon 1` /
+  `--mon 2` pins a display manually (0 = the whole virtual desktop across
+  all displays -- a capture like that shows every monitor side by side,
+  which is exactly what used to make detection fail with
+  "confidence too low").
 - **Keys do nothing in game** — press **F3** to switch the key backend to
   pydirectinput (DirectInput events; the prebuilt exe bundles it already)
   and start again with F1. From the sources you can also run

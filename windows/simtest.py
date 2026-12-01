@@ -76,7 +76,7 @@ def run_session(drop_rate, stop_after_keys=None, seed=1234):
     state = random_scramble(rng)
     game = VirtualGame(state, rng, drop_rate=drop_rate)
 
-    def fake_capture(cfg):
+    def fake_capture(cfg, mon=None):
         scene = make_synthetic_screenshot(nrng, game.state, ref512)
         return scene
 
@@ -93,9 +93,9 @@ def run_session(drop_rate, stop_after_keys=None, seed=1234):
     auto_solver.VERIFY_SETTLE_S = 0.0
 
     cfg = types.SimpleNamespace(
-        delay=1, verify_every=8, mon=0, region=None, invert=False,
+        delay=1, verify_every=8, mon=None, region=None, invert=False,
         dry_run=False, input="keyboard", max_median=4.5, max_recover=8,
-        debug_dir=None, debug_n=0)
+        debug_dir=None, debug_n=0)   # mon=None: default auto display pick
     test_control = types.SimpleNamespace(stop=False)
 
     session = auto_solver.Session(cfg, detector)
