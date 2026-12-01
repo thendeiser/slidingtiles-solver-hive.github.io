@@ -90,9 +90,9 @@ def capture_rgb(cfg):
                 mss.tools.to_png(shot.rgb, shot.size, output=path)
             except Exception:
                 pass
-        raw = np.frombuffer(shot.rgb, dtype=np.uint8)  # BGRA rows
-        bgr = raw.reshape(shot.height, shot.width, 4)
-        return np.ascontiguousarray(bgr[:, :, [2, 1, 0]])  # -> RGB
+        raw = np.frombuffer(shot.rgb, dtype=np.uint8)
+        rgb = raw.reshape(shot.height, shot.width, 3)
+        return np.ascontiguousarray(rgb)
 
 
 def downscale(img, max_dim=MAXDIM):
