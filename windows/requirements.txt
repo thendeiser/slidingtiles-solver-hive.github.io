@@ -1,0 +1,7 @@
+numpy>=1.21
+scipy>=1.7
+mss>=7.0
+keyboard>=0.13.4
+
+# optional, for --input pydirect (games that ignore virtual-key events):
+# pydirectinput>=1.0.4
