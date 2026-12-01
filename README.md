@@ -5,6 +5,10 @@ puzzle on the wall in the Winterfest hub). Upload a screenshot of the puzzle —
 distance, FOV or brightness — and the page tells you the exact sequence of tile taps that
 completes it. The hidden tile appears at the **top-right corner** when you finish, exactly like in game.
 
+There is also a **Windows auto-solver** in [`windows/`](windows/README.md) that plays the puzzle for
+you in game: it captures the screen, reuses this exact detection + solver pipeline, and taps
+W/A/S/D with a ~650 ms gap per move. Toggle it with **F1**, stop it with the same key.
+
 > 100% of the work happens in your browser: no uploads, no server, no dependencies.
 > You can also just download `index.html` + the `.js` files and open them locally.
 
@@ -20,6 +24,9 @@ completes it. The hidden tile appears at the **top-right corner** when you finis
 If detection ever struggles with your shot, you can:
 - **Adjust corners** — drag the four corners onto the board and it re-analyzes instantly.
 - **Fix tiles manually** — click two tiles in the reconstructed board to swap them.
+
+To have the computer do the tapping for you, see the [Windows auto-solver](windows/README.md)
+(Python; screen capture + W/A/S/D input, F1 start/stop, mid-run board verification).
 
 ## How it works
 
@@ -47,9 +54,12 @@ If detection ever struggles with your shot, you can:
 | `pipeline.js` | board detection, warp, tile classification |
 | `solver.js` | sliding-puzzle move search (63 tiles + blank) |
 | `refgrid0.js` … `refgrid7.js` | quantized solved-board reference grid (64×64, 12-bit color), split into loadable chunks |
+| `windows/` | the Windows auto-solver (Python port of the same pipeline + auto-play) |
 
 ## Notes
 
 - Tested against close-up, perspective and bright/dark screenshots of the puzzle.
 - The site is a plain static page: host it anywhere (GitHub Pages, local disk, …).
+- The auto-solver's Python port is validated against `solver.js` move-by-move
+  (`windows/selftest.py`) and end-to-end on a simulated board (`windows/simtest.py`).
 - Not affiliated with The Hive; fan-made tool for the Winterfest event.
